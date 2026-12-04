@@ -1,0 +1,87 @@
+name: Verify A5 CPU dependency installation
+
+on:
+  push:
+    branches: [ci/verify-a5-cpu-install]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      image: ascendai/cann:9.1.0-950-ubuntu22.04-py3.12
+    steps:
+      - name: Check out the exact PR revision
+        uses: actions/checkout@v7.0.0
+        with:
+          ref: 87593d4b90a7c1b242ef796eae10d6ca79b1675e
+          persist-credentials: false
+
+      - name: Load the workflow parser
+        run: python -m pip install pyyaml
+
+      - name: Run the merged main workflow installation step
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import importlib.metadata as metadata
+          import json
+          import pathlib
+          import platform
+          import subprocess
+          import urllib.request
+
+          import yaml
+
+          source_commit = 'faa3c8a3ccbba777c98a2de5d7db4d2e628510dd'
+          source_url = (
+              'https://raw.githubusercontent.com/fla-org/flash-linear-attention/'
+              f'{source_commit}/.github/workflows/agent-ascend-a5-tests.yml'
+          )
+          with urllib.request.urlopen(source_url, timeout=60) as response:
+              source = response.read().decode()
+          workflow = yaml.safe_load(source)
+          installation = next(
+              step['run'] for step in workflow['jobs']['test']['steps']
+              if step.get('name') == 'Install PR revision and NPU dependencies'
+          )
+          print('Installer workflow revision:', source_commit, flush=True)
+          print('Host architecture:', platform.machine(), flush=True)
+          print(installation, flush=True)
+          assert platform.machine() == 'x86_64'
+          subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', installation], check=True)
+          expected = {
+              'torch': '2.10.0+cpu',
+              'torchvision': '0.25.0+cpu',
+              'torch-npu': '2.10.0.post7',
+              'triton-ascend': '3.6.0',
+          }
+          actual = {name: metadata.version(name) for name in expected}
+          print(json.dumps(actual, indent=2), flush=True)
+          assert actual == expected, (actual, expected)
+          reports = pathlib.Path('installation-report')
+          reports.mkdir(exist_ok=True)
+          report = {
+              'pr_head': '87593d4b90a7c1b242ef796eae10d6ca79b1675e',
+              'installer_workflow_revision': source_commit,
+              'installer_sha256': hashlib.sha256(installation.encode()).hexdigest(),
+              'python': platform.python_version(),
+              'architecture': platform.machine(),
+              'installed_versions': actual,
+              'scope': 'Installation only; NPU runtime tests were not executed.',
+          }
+          (reports / 'versions.json').write_text(json.dumps(report, indent=2) + '\n')
+          (reports / 'installer-workflow.yml').write_text(source)
+          PY
+
+      - name: Upload installation evidence
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: a5-cpu-installation-evidence
+          path: installation-report/
+          retention-days: 7
