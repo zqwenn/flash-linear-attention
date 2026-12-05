@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   install:
@@ -103,7 +104,8 @@ jobs:
       - name: Check out the exact PR revision
         uses: actions/checkout@v7.0.0
         with:
-          ref: 87593d4b90a7c1b242ef796eae10d6ca79b1675e
+          ref: 5e0132b34fa5ad4ebfea92e50e155b543f6d8375
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Python
@@ -127,13 +129,28 @@ jobs:
 
           selector = 'tests/ops/test_solve_tril.py::test_solve_tril_ill_conditioned'
           expected = {
-              f'{selector}[rank1_beta2-dot_precisiontf32x3-methodrecursive_doubling]',
-              f'{selector}[lowrank_beta2-dot_precisionieee-methodrecursive_doubling]',
-              f'{selector}[bidiag-dot_precisionbf16x3-methodrecursive_doubling]',
+              f'{selector}[rank1_beta2-tf32x3-recursive_doubling]',
+              f'{selector}[lowrank_beta2-ieee-recursive_doubling]',
+              f'{selector}[bidiag-bf16x3-recursive_doubling]',
           }
           reports = pathlib.Path('collection-report')
           reports.mkdir(exist_ok=True)
           command = [sys.executable, '-m', 'pytest', '--collect-only', '-q', '--color=no']
+          rank1 = f'{selector}[rank1_beta2-tf32x3-recursive_doubling]'
+          test_file = pathlib.Path('tests/ops/test_solve_tril.py')
+          patched_source = test_file.read_bytes()
+          baseline_source = subprocess.check_output([
+              'git', 'show', '87593d4b90a7c1b242ef796eae10d6ca79b1675e:tests/ops/test_solve_tril.py',
+          ])
+          try:
+              test_file.write_bytes(baseline_source)
+              baseline = subprocess.run(command + [rank1], capture_output=True, text=True)
+              (reports / 'baseline-collect.log').write_text(baseline.stdout + baseline.stderr)
+              print('Baseline collection exit code:', baseline.returncode, flush=True)
+              assert baseline.returncode != 0, 'Baseline unexpectedly accepted the previously invalid target'
+              assert 'not found' in baseline.stderr.lower(), baseline.stderr
+          finally:
+              test_file.write_bytes(patched_source)
           result = subprocess.run(command + [selector], capture_output=True, text=True)
           print(result.stdout, flush=True)
           print(result.stderr, file=sys.stderr, flush=True)
@@ -145,13 +162,14 @@ jobs:
           }
           assert nodeids == expected, (nodeids, expected)
           report = {
-              'pr_head': '87593d4b90a7c1b242ef796eae10d6ca79b1675e',
+              'pr_head': '5e0132b34fa5ad4ebfea92e50e155b543f6d8375',
               'selector': selector,
               'nodeids': sorted(nodeids),
+              'baseline_head': '87593d4b90a7c1b242ef796eae10d6ca79b1675e',
+              'baseline_target_returncode': baseline.returncode,
               'scope': 'CPU collection only; NPU kernels are not executed.',
           }
           (reports / 'nodeids.json').write_text(json.dumps(report, indent=2) + '\n')
-          rank1 = f'{selector}[rank1_beta2-dot_precisiontf32x3-methodrecursive_doubling]'
           subprocess.run(command + [rank1], check=True)
           PY
 
@@ -161,4 +179,119 @@ jobs:
         with:
           name: pytest-target-collection-evidence
           path: collection-report/
+          retention-days: 7
+
+  host-checks:
+    if: github.event_name == 'push' || inputs.mode == 'collect'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: 5e0132b34fa5ad4ebfea92e50e155b543f6d8375
+          persist-credentials: false
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Snapshot exact PR metadata
+        uses: actions/github-script@v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const target = {owner: 'fla-org', repo: 'flash-linear-attention', pull_number: 1965};
+            const {data: pr} = await github.rest.pulls.get(target);
+            if (pr.head.sha !== '5e0132b34fa5ad4ebfea92e50e155b543f6d8375') throw new Error('PR head changed');
+            const commits = await github.paginate(github.rest.pulls.listCommits, target);
+            const files = await github.paginate(github.rest.pulls.listFiles, target);
+            fs.mkdirSync('host-validation', {recursive: true});
+            fs.writeFileSync('host-validation/pr.json', JSON.stringify(pr));
+            fs.writeFileSync('host-validation/commits.json', JSON.stringify(commits));
+            fs.writeFileSync('host-validation/files.json', JSON.stringify(files));
+      - name: Install lint utilities
+        run: python -m pip install pre-commit==4.3.0 pyyaml
+      - name: Check copyright headers
+        run: python scripts/check_header.py --check
+      - name: Test metadata validators
+        run: node --test scripts/test_check_pr_commits.cjs scripts/test_check_pr_size.cjs
+      - name: Validate actual PR commit subjects and size
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const commits = JSON.parse(fs.readFileSync('host-validation/commits.json', 'utf8'));
+          const pr = JSON.parse(fs.readFileSync('host-validation/pr.json', 'utf8'));
+          for (const error of [
+            require('./scripts/check_pr_commits.cjs')(commits),
+            require('./scripts/check_pr_size.cjs')(pr),
+          ]) {
+            if (error) throw new Error(error);
+          }
+          console.log('Actual PR metadata passed:', pr.head.sha, commits.length, 'commits');
+          JS
+      - name: Run title, checklist, scratch-directory and lint checks
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+
+          import yaml
+
+          reports = pathlib.Path('host-validation')
+          pr = json.loads((reports / 'pr.json').read_text())
+          files = json.loads((reports / 'files.json').read_text())
+          env = {**os.environ, 'PR_TITLE': pr['title'], 'PR_BODY': pr['body']}
+          validations = [
+              ('.github/workflows/check-pr-title.yml', 'check-pr-title', 'Check PR title prefix'),
+              ('.github/workflows/check-pr-title.yml', 'check-pr-title', 'Check the PR body for a complete checklist'),
+              ('.github/workflows/check-no-oj.yml', 'no-oj-tests', 'Fail if tests/oj/ is present'),
+          ]
+          for workflow_path, job, step_name in validations:
+              workflow = yaml.safe_load(pathlib.Path(workflow_path).read_text())
+              step = next(step for step in workflow['jobs'][job]['steps'] if step.get('name') == step_name)
+              print('Running original workflow check:', step_name, flush=True)
+              subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step['run']], env=env, check=True)
+          subprocess.run(['pre-commit', 'run', '--files', *[file['filename'] for file in files]], check=True)
+          report = {'pr_head': pr['head']['sha'], 'checks': [name for _, _, name in validations],
+                    'all_changed_files_lint': 'passed', 'copyright_headers': 'passed',
+                    'commit_subjects_and_pr_size': 'passed'}
+          (reports / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
+          PY
+      - name: Upload host validation evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: host-validation-evidence
+          path: host-validation/
+          retention-days: 7
+
+  split-package:
+    if: github.event_name == 'push' || inputs.mode == 'collect'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.0
+        with:
+          ref: 5e0132b34fa5ad4ebfea92e50e155b543f6d8375
+          persist-credentials: false
+      - uses: actions/setup-python@v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install original CPU test dependencies
+        run: |
+          pip install torch==2.7.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[cpu,test]' 'transformers==5.6.2' setuptools wheel
+      - name: Check split packages, public API, and dependent-test discovery
+        run: |
+          python -m pytest -q \
+            tests/test_split_package_release.py \
+            tests/test_public_api.py \
+            tests/test_dependency_finder.py \
+            --junitxml=split-package-report.xml
+      - name: Upload package validation evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: split-package-validation-evidence
+          path: split-package-report.xml
           retention-days: 7
